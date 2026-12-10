@@ -2,7 +2,7 @@
 
 An MCP server, CLI and agent samples for **ANA's own fare engine**.
 
-Ask an agent "what does ANA charge Delhi→Tokyo on 25 December?" and get real
+Ask an agent "what does ANA charge Delhi→Tokyo on 24 January?" and get real
 inventory — itineraries, fare codes, base/taxes split, seats left — straight from
 `booking.ana.co.jp`'s reservation API. No aggregator, no scraping, no browser.
 
@@ -150,14 +150,23 @@ PASS  fx: JPY->INR available
 }
 ```
 
-Restart the client; four tools appear:
+Restart the client; eight tools appear — five for search and pricing, three for
+the human-checkout handoff (`ana_build_handoff`, `ana_verify_handoff`,
+`ana_record_booking`):
 
 | Tool | Purpose |
 |---|---|
 | `ana_locations` | Resolve a place to ANA's `LOCATION_ID` |
 | `ana_search_fares` | One-way and round-trip quotes |
 | `ana_cheapest_dates` | Cheapest fare per date over a range |
+| `ana_build_handoff` | Freeze one quote into a handoff packet + browser replay script |
+| `ana_verify_handoff` | Re-price a packet; report drift, seats, verdict |
+| `ana_record_booking` | Reconcile what was paid against what was quoted |
 | `ana_fx` | Approximate FX from JPY |
+| `ana_health` | Local pacing, breaker and request-health state (offline) |
+
+The last four are about the boundary: three of them exist to stop an agent
+quoting a number it can no longer back up, and the fourth never let an agent pay.
 
 ## Samples
 
@@ -175,14 +184,15 @@ agent quoting fares wrongly.
 ## Two findings that make this worth using
 
 **Round trips are priced as through-fares, not sums of one-ways.**
-DEL→NRT 25 Dec + NRT→DEL 6 Jan: the two one-ways were ¥327,020 + ¥294,800 =
-¥621,820. ANA's combined round-trip fare for the same flights was **¥380,360**.
-Any tool that adds one-ways overstates a return by ~40% here.
+DEL→NRT 24 Jan + NRT→DEL 31 Jan: the two one-ways were ¥140,300 + ¥294,800 =
+¥435,100. ANA's combined round-trip fare for the same flights was **¥236,980**.
+Any tool that adds one-ways overstates a return by 46% here.
 
-**City vs airport codes change the inventory you see.** Searching `DEL` (city)
-found a 17h35 one-stop itinerary on 22 Dec at ¥244,070; searching the Narita
-airport code alone returned a 25h two-stop itinerary. Prefer city codes unless
-the user pins an airport.
+**City vs airport codes change the inventory you see.** Pinning the destination
+to Narita (`NRT`) answers with a 17h35 one-stop via Bangkok; asking for Haneda
+(`HND`) on the same date returns two nonstops (`NH838`, `NH6892`). The code you
+pass changes which airline's inventory you are even shown — prefer city codes
+unless the user pins an airport.
 
 ## The scenario
 
@@ -197,31 +207,49 @@ that journey is now documented twice, so it can be read and so it can be checked
   checks every number in both documents.
 
 ```bash
-python3 scenarios/verify.py            # live, 24 claims, ~20s
+python3 scenarios/verify.py            # live, 27 claims, ~40s
 python3 scenarios/verify.py --offline  # fixtures only
 ```
 
 ```
 PASS  combined beats two one-ways
-      combined 380,360 < one-ways 621,820 (saving 241,460)
+      combined 236,980 < one-ways 435,100 (saving 198,120)
 PASS  one-way duration
       17:35
 ```
 
 Structure is asserted hard; prices warn when they drift and fail under
-`--strict`. The point is that the docs can't quietly go stale.
+`--strict`; a date ANA has stopped selling reports `STALE` and tells you to
+re-capture with `scenarios/capture.py`. The point is that the docs can't quietly
+go stale.
 
 ## Tests
 
 ```bash
-./scripts/selftest.sh --offline   # offline only, 12 tests, ~0s
+./scripts/selftest.sh --offline   # offline only, 12 parser tests, ~0s
 ./scripts/selftest.sh             # adds the live conformance check
-python3 scenarios/verify.py       # the documented scenario, live
+./scripts/eval.sh                 # parser + handoff + contract + resilience sets
+python3 scenarios/verify.py       # the documented scenario, live (27 claims)
 ```
 
 The offline suite runs against captured API responses in `tests/fixtures/`, so it
 works with no network. `mcp/.venv` is only needed for the MCP server; the
-parser tests need nothing but Python.
+parser, handoff and contract tests need nothing but Python.
+
+Three suites, three jobs:
+
+| Suite | Question it answers |
+|---|---|
+| `tests/test_parsers.py` | does the parser still read ANA's payloads correctly? |
+| `tests/test_handoff.py` | does the packet/verify/reconcile contract hold? (pure, no socket) |
+| `tests/test_contract.py` | do the docs, the sample schemas and the server agree on which tools exist? |
+
+`scripts/eval.sh` runs the resilience sets described in
+[`docs/RESILIENCE.md`](docs/RESILIENCE.md): pacing under threads, the
+shared cross-process budget, the in-flight cap, retries and the circuit breaker,
+cache atomicity, metrics, and an end-to-end run against a fake ANA edge that
+returns 403 on bursts. `./scripts/loadtest.py` is the opt-in ramp against the
+real edge.
 
 CI lives in `.github/workflows/ci.yml` and runs from the mirror repo — GitHub
 only executes workflows at a repository root, so inside this monorepo folder it
@@ -232,9 +260,10 @@ is inert.
 - **JPY only.** ANA ignores `currencyCode`; `convert_to` is an approximate
   side-note from an FX API.
 - **Throttled.** ANA's edge returns HTTP 403 under bursts and rejects a default
-  `Python-urllib` User-Agent outright. The server paces calls (~1 s), sends an
-  explicit UA, and retries with backoff. `ana_cheapest_dates` is intentionally
-  slow.
+  `Python-urllib` User-Agent outright. The server paces calls (~1 s, shared by
+  every local process), sends an explicit UA, retries with jittered backoff and
+  opens a circuit breaker instead of hammering. `ana_cheapest_dates` is
+  intentionally slow; see [`docs/RESILIENCE.md`](docs/RESILIENCE.md).
 - **Result sets expire.** ANA's `resultSetId` is short-lived; the server uses one
   per call and never persists it.
 - **Legacy host blocked.** `aswbe.ana.co.jp` is WAF-blocked from many networks;
@@ -252,6 +281,11 @@ is inert.
   contract, phases, guardrails.
 - [`docs/SCENARIO.md`](docs/SCENARIO.md) — the Delhi→Tokyo journey as user
   prompts, the itinerary, the invariants, and the handoff boundary.
+- [`scenarios/`](scenarios/) — the same journey as a pasteable prompt script, a
+  machine-readable claim set, a live checker and a re-capture script.
+- [`docs/RESILIENCE.md`](docs/RESILIENCE.md) — the concurrency checklist:
+  pacing, cross-process budget, retries, circuit breaker, cache atomicity,
+  observability, and the evaluator for each.
 - [`SECURITY.md`](SECURITY.md) — credentials, data handling, responsible use.
 
 ## License
